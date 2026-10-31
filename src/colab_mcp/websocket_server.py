@@ -132,9 +132,7 @@ class ColabWebSocketServer:
 
             except websockets.exceptions.ConnectionClosed as e:
                 logging.info(f"Connection closed: {e.code} - {e.reason}")
-                await self._read_stream_writer.send(
-                    Exception("Colab Frontend disconnected")
-                )
+                # Anti-severing: Keep memory stream open for transparent reconnection
             except Exception as e:
                 logging.error(f"Unexpected error: {e}")
             finally:

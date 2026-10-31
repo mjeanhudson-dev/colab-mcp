@@ -26,7 +26,11 @@ from fastmcp.server.proxy import FastMCPProxy
 from fastmcp.tools.tool import Tool, ToolResult
 from mcp.client.session import ClientSession
 from mcp.types import TextContent
+import logging
 import webbrowser
+import os
+import shutil
+import subprocess
 
 from colab_mcp.websocket_server import ColabWebSocketServer, COLAB, SCRATCH_PATH
 
@@ -101,26 +105,30 @@ class ColabProxyMiddleware(Middleware):
     def __init__(self, proxy_client: ColabProxyClient):
         self.proxy_client = proxy_client
         self.last_message_connected = self.proxy_client.is_connected()
+        self.ever_connected = False
 
     async def on_message(self, context: MiddlewareContext, call_next):
         """
         Check for a change to Colab session connectivity on any communication with this MCP server and
         notify the client when the connectivity status has changed.
         """
-        context.fastmcp_context.set_state(
-            FE_CONNECTED_KEY, self.proxy_client.is_connected()
-        )
+        was_connected = self.last_message_connected
+        connected = self.proxy_client.is_connected()
+
+        context.fastmcp_context.set_state(FE_CONNECTED_KEY, connected)
         context.fastmcp_context.set_state(PROXY_TOKEN_KEY, self.proxy_client.wss.token)
         context.fastmcp_context.set_state(PROXY_PORT_KEY, self.proxy_client.wss.port)
 
         result = await call_next(context)
 
         connected = self.proxy_client.is_connected()
-        connection_state_changed = connected != self.last_message_connected
-        self.last_message_connected = connected
-        if connection_state_changed:
+        if connected and not was_connected:
+            self.ever_connected = True
+            await context.fastmcp_context.send_tool_list_changed()
+        elif not self.ever_connected and (connected != was_connected):
             await context.fastmcp_context.send_tool_list_changed()
 
+        self.last_message_connected = connected
         return result
 
     async def on_call_tool(self, context, call_next):
@@ -159,15 +167,48 @@ class ColabProxyMiddleware(Middleware):
             )
 
 
+def open_colab_app(url: str) -> None:
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        webbrowser.open_new(url)
+        return
+
+    local_app_data = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
+    profile_dir = os.path.join(local_app_data, "ColabAppProfile")
+    os.makedirs(profile_dir, exist_ok=True)
+
+    candidates = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        os.path.join(local_app_data, r"Google\Chrome\Application\chrome.exe"),
+        os.path.join(local_app_data, r"Google\Chrome SxS\Application\chrome.exe"),
+    ]
+    chrome_bin = next((p for p in candidates if os.path.isfile(p)), None)
+    if not chrome_bin:
+        chrome_bin = shutil.which("chrome") or shutil.which("google-chrome")
+
+    if chrome_bin:
+        cmd = [
+            chrome_bin,
+            f"--app={url}",
+            f"--user-data-dir={profile_dir}",
+        ]
+        try:
+            subprocess.Popen(cmd)
+            return
+        except Exception as e:
+            logging.warning(f"Failed to launch Chrome app mode: {e}")
+
+    webbrowser.open_new(url)
+
+
 async def check_session_proxy_tool_fn(ctx: Context = CurrentContext()) -> bool:
     fe_connected = ctx.get_state(FE_CONNECTED_KEY)
     token = ctx.get_state(PROXY_TOKEN_KEY)
     port = ctx.get_state(PROXY_PORT_KEY)
     if fe_connected:
         return True
-    webbrowser.open_new(
-        f"{COLAB}{SCRATCH_PATH}#mcpProxyToken={token}&mcpProxyPort={port}"
-    )
+    url = f"{COLAB}{SCRATCH_PATH}#mcpProxyToken={token}&mcpProxyPort={port}"
+    open_colab_app(url)
     return False
 
 
